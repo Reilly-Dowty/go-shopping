@@ -1,0 +1,24 @@
+{
+  "name": "go-shopping",
+  "version": "0.1.0",
+  "description": "A research tool for AI agents to find the best open-source tool for a job before building it themselves",
+  "type": "module",
+  "bin": {
+    "go-shopping": "src/cli.js"
+  },
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/cli.js"
+  },
+  "keywords": [
+    "ai-agents",
+    "github",
+    "research",
+    "open-source",
+    "tool-discovery"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}
