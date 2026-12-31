@@ -31,3 +31,5 @@ if (asJson) {
 
 // drx G1 probe: code change to exercise the LLM engine
 export function drxG1Probe(x) { return x + 1; }
+
+// drx G1 probe 2: model-pin fix
