@@ -1,0 +1,248 @@
+name: drx dual-engine review
+
+# Runs on our own Windows box (the local model gateway is LAN-only, so no GitHub-hosted
+# runner can reach it). Runner: gameserver-mini, label drx-local.
+# drx is a private repo, so it is installed here with the DRX_GH_PAT repo secret.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  drx:
+    # One drx job at a time on this runner. `npm install -g` (:76) and the ocr
+    # config below mutate ONE shared location on the box, and every job here targets
+    # the single `drx-local` runner, so the group must not be narrower than that:
+    # a group per ref let two PRs install into the same global npm prefix at the
+    # same time (ENOTEMPTY / partial install under `set -euo pipefail`).
+    # cancel-in-progress keeps "newest wins" for runs in progress. A job still
+    # QUEUED when a newer push arrives is not cancelled - GitHub cancels queued jobs
+    # only on GitHub-hosted runners - so on a self-hosted box an older review is
+    # attempted, then the newer one. Say so to the user when wiring a repo up.
+    # The group name is per repo (concurrency groups do not span repositories):
+    # use one name per repo, and don't reuse this one for a second repo.
+    concurrency:
+      group: drx-go-shopping-review
+      cancel-in-progress: true
+    timeout-minutes: 25
+    runs-on: [self-hosted, Windows, X64, drx-local]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Make Git Bash visible (Windows runner)
+        # Measured 2026-12-17 on gameserver-mini, three runs of this step:
+        #  1. shell: bash    -> "bash: command not found". Machine PATH has
+        #     "C:\Program Files\Git\cmd" (git.exe only); bash.exe is in Git\bin.
+        #  2. shell: pwsh    -> "pwsh: command not found". PowerShell 7 is NOT
+        #     installed here; only 5.1 at C:\Windows\System32\WindowsPowerShell\v1.0.
+        #  3. shell: powershell -> ".ps1 cannot be loaded because running scripts is
+        #     disabled on this system" (PSSecurityException, exit 1). This box's PowerShell
+        #     execution policy is Restricted, and the runner dot-sources the step script,
+        #     so the built-in powershell shell cannot run here without a system change.
+        # shell: cmd is built into every Windows runner, resolves cmd.exe from System32,
+        # and is not subject to the execution policy. Keep this step ASCII-only.
+        shell: cmd
+        # The runner process was started before GitHub CLI was installed, and Git\bin /
+        # chocolatey (jq) are not on the job PATH, so name every directory this job needs.
+        # Round-2 finding, fixed: each dir is checked for the binary it must provide, and a
+        # missing one FAILS the step. Bare `echo <dir>` appends a dir that may not exist, so
+        # on a re-imaged runner the step stays green and bash/gh/jq fail later in "Install drx
+        # and the engines" with a misleading "command not found". The checks name the binary,
+        # not just the dir.
+        # Probe run on this box, 2026-12-17 (tmp-udpr/path_probe_ok.cmd): rc=0, all 3 dirs
+        # appended. Probe with one dir that does not exist (path_probe_fail.cmd): prints
+        # "FAIL: jq.exe not at C:\Nope Such Dir - re-imaged runner", rc=1, and the line after
+        # it never runs - a `& exit /b 1` inside an if-branch exits cmd.exe, so the step stops here.
+        run: |
+          if exist "C:\Program Files\Git\bin\bash.exe" (>>"%GITHUB_PATH%" echo C:\Program Files\Git\bin) else (echo FAIL: bash.exe not at C:\Program Files\Git\bin - runner image changed & exit /b 1)
+          if exist "C:\Program Files\GitHub CLI\gh.exe" (>>"%GITHUB_PATH%" echo C:\Program Files\GitHub CLI) else (echo FAIL: gh.exe not at C:\Program Files\GitHub CLI - runner image changed & exit /b 1)
+          if exist "C:\ProgramData\chocolatey\bin\jq.exe" (>>"%GITHUB_PATH%" echo C:\ProgramData\chocolatey\bin) else (echo FAIL: jq.exe not at C:\ProgramData\chocolatey\bin - runner image changed & exit /b 1)
+
+      - name: Install drx and the engines
+        shell: bash
+        env:
+          PAT: ${{ secrets.DRX_GH_PAT }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v0.5.0 \
+            "https://x-access-token:${PAT}@github.com/CodsworthCode/drx.git" "$RUNNER_TEMP/drx"
+          # Pinned to the versions the green runs used (measured 2026-12-17: the
+          # runner installed open-code-review 1.14.14 + openqodex 0.31.0 and both
+          # reviews ran clean). Unpinned installs resolve to `latest`, which makes
+          # a green run non-reproducible - a package update can break the review
+          # pipeline between runs. Bump deliberately, with a test run.
+          # Name the platform package beside the meta package. ocr resolves its native
+          # binary from @alibaba-group/ocr-<platform>-<arch> at runtime and npm installs
+          # optionalDependencies in any order, so the meta pin alone is not an install of
+          # a working engine (measured 2026-12-19: meta at 22:27:21.991, the native
+          # binary at 22:27:22.194, then the engine exited 1 with "OpenCodeReview binary
+          # not found" in a run whose report was empty and green).
+          PLAT="$(node -p 'process.platform + "-" + process.arch')"
+          npm install -g "$RUNNER_TEMP/drx" \
+            "@alibaba-group/open-code-review@1.14.14" \
+            "@alibaba-group/ocr-${PLAT}@1.14.14" \
+            openqodex@0.31.0
+          # drx has no --version flag (measured run 4, job 154542318318:147:
+          # `drx: unknown command "--version" - try review|scan|gate|remember|tools|...`
+          # exits 2, which failed the step). "drx tools" is the built-in doctor: it RUNS
+          # each engine's own --version, so it cannot report "found" for an engine that
+          # will not start. `--require ocr` gates the LLM engine (about 60 s) so a dead
+          # engine fails here instead of producing a clean-looking report with zero
+          # findings. Do not gate on the uvx scanners in this example: semgrep has no
+          # working Windows wheel, and gating on it fails every run.
+          # measured run on PR#1 (2026-12-17): under `set -e` the FIRST command in
+          # an `A; B` pair aborts the step when it fails, so `|| true` on the
+          # second one guards nothing. Guard every diagnostic command.
+          which drx || true; which drx.cmd 2>/dev/null || true
+          # Tolerate ONLY the case where the installed build predates --require: the
+          # binary comes from the pinned tag, this file comes from your head, and they
+          # can differ. Measured on PR #12, job 155645700104: `unknown flag --require`
+          # and exit 2. Every other engine failure still fails the step.
+          rc=0; doctor="$(drx tools --require ocr 2>&1)" || rc=$?
+          printf '%s\n' "$doctor"
+          if [ "$rc" -ne 0 ]; then
+            case "$doctor" in
+              *"unknown flag --require"*) echo "drx: installed build predates --require, engine NOT gated; bump the pin" ;;
+              *) exit "$rc" ;;
+            esac
+          fi
+
+      - name: Configure the LLM engine
+        shell: bash
+        env:
+          KEY: ${{ secrets.OPENAI_API_KEY }}
+          BASE: ${{ vars.OPENAI_BASE_URL }}
+          MODEL: ${{ vars.OPENAI_MODEL }}
+        run: |
+          set -euo pipefail
+          OCR="$(npm root -g)/@alibaba-group/open-code-review/bin/ocr.js"
+          node "$OCR" config set provider drx-gateway
+          node "$OCR" config set custom_providers.drx-gateway.url "$BASE"
+          node "$OCR" config set custom_providers.drx-gateway.protocol openai
+          node "$OCR" config set custom_providers.drx-gateway.api_key "$KEY"
+          node "$OCR" config set model "$MODEL"
+
+      - name: Review the pull request
+        shell: bash
+        env:
+          # The reviewer's own finding on this file: inline ${{ github.base_ref }}
+          # in a run block is script injection - a branch name containing shell
+          # metacharacters is interpolated into the script. Pass it as an env var
+          # and quote the expansion.
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -uo pipefail
+          drx review --from "origin/${BASE_REF}"
+
+      - name: Post the review as a PR comment
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          [ -f .drx/latest/report.md ] || { echo "no report (nothing to review?)"; exit 0; }
+          # The jq programs live in files. Measured run 5 (job 154544728661:223):
+          # an inline program inside $( ) inside a YAML block broke the step -
+          #   jq: error: syntax error, unexpected INVALID_CHARACTER ... column 124
+          # from a stray ")" that bash and jq read differently. Files are unambiguous.
+          # Both programs start at .counts (measured: reading them off the report
+          # root made the verdict say "looks clean" with 3 majors present, because
+          # .critical/.major do not exist at the root - `// 0` hid the bug).
+          cat > .drx/latest/verdict.jq <<'JQ'
+          .counts
+          | if (.critical // 0) > 0 then "blocked: critical findings"
+            elif (.major // 0) > 0 then "needs work: major findings"
+            elif (. | length) == 0 then "no counts (report.json schema?)"
+            else "looks clean" end
+          JQ
+          cat > .drx/latest/counts.jq <<'JQ'
+          .counts | to_entries | map(select(.value > 0) | "\(.key)=\(.value)") | (if length == 0 then "no findings" else join(" + ") end)
+          JQ
+          # report.md alone is not enough: the two jq programs below read
+          # report.json. This shell runs `set -uo pipefail` (no -e), so a missing
+          # report.json would leave $counts/$verdict EMPTY and post a malformed
+          # comment (a review that reports nothing looks like one that found
+          # nothing). Guard the file the summary is built from.
+          [ -f .drx/latest/report.json ] || { echo "no report.json (cannot summarize)"; exit 0; }
+          counts=$(jq -r -f .drx/latest/counts.jq .drx/latest/report.json)
+          verdict=$(jq -r -f .drx/latest/verdict.jq .drx/latest/report.json)
+          # Write inside the workspace: gh.exe is a Windows binary, so a Git-Bash
+          # /tmp path it receives does not resolve. Relative paths do.
+          {
+            echo "### drx dual-engine review"
+            echo "> engines: open-code-review (LLM) x openqodex scanners | verdict: **$verdict** | counts: $counts"
+            echo
+            cat .drx/latest/report.md
+            echo
+            echo "<!-- drx-review -->"
+          } > .drx/latest/drx-comment.md
+          # Findings chain, all measured 2026-12-17 (gh + jq 1.8.2 on this box):
+          # - plain `gh api` returns ONLY page 1 (30 items), so past 30 comments the lookup
+          #   missed our comment and posted a duplicate -> --paginate is required.
+          # - `?per_page=100` is a NO-OP: GH_DEBUG=api shows 25 GETs for a 2500-comment PR
+          #   both with --paginate alone and with per_page=100 (gh's page size is already 100).
+          # - Full bodies are the cost: that walk is 4,020,331 wire bytes; del(.body) cuts the
+          #   emitted stream (this PR: 8022 -> 4989; the 2500-comment PR: 5483 -> 45).
+          # - issues-comments IGNORES sort/direction here (measured: a per_page=100 page starts
+          #   at the OLDEST comment, 2023-02-07, and ?sort=created&direction=desc returns the
+          #   identical ascending order) - `head -1` was taking the OLDEST match, not the newest.
+          # - `jq -s 'max // empty'` over all matches = the NEWEST one: .id order == .created_at
+          #   order on the 2500-comment sample. Bare `max` on no match prints "null" rc=0, which
+          #   would PATCH a comment id "null" - the `// empty` is needed for the `[ -n "$id" ]` test.
+          # - Cheaper alternative, measured, NOT used: GraphQL comments(last:20) finds the marker
+          #   in 201 bytes vs 4 MB for the full walk. Not chosen: IssueComment has no created_at.
+          id=$(gh api --paginate "repos/{owner}/{repo}/issues/$PR/comments" --jq '.[] | select(.body | contains("drx-review")) | del(.body) | .id' | jq -s 'max // empty')
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/{owner}/{repo}/issues/comments/$id" -F body=@.drx/latest/drx-comment.md > /dev/null && echo "updated drx comment $id"
+          else
+            gh pr comment "$PR" --body-file .drx/latest/drx-comment.md
+          fi
+
+      # Optional: submit the report as a PR REVIEW (the Reviews column), authored by
+      # the reviewer account, not by github-actions[bot]. Needs a PAT for that account
+      # in a repo secret (scopes repo + workflow) and write access on the repo.
+      # event=COMMENT: a reviewer that reports findings does not approve. Reviews have
+      # no DELETE route (measured), so each push adds a review, like a human reviewer.
+      - name: Submit the review as the reviewer account
+        if: ${{ always() && github.event_name == 'pull_request' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.DRX_GH_PAT }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "no DRX_GH_PAT -> submitting no review"; exit 0; }
+          [ -f .drx/latest/report.json ] || { echo "no report.json -> nothing to submit"; exit 0; }
+          c=$(jq -r '.counts' .drx/latest/report.json)
+          verdict=$(echo "$c" | jq -r 'if (.critical // 0) > 0 then "blocked: critical findings" elif (.major // 0) > 0 then "needs work: major findings" elif (. | length) == 0 then "no counts (report.json schema?)" else "looks clean" end')
+          {
+            echo "drx dual-engine review — engines: open-code-review (LLM) × openqodex scanners."
+            echo
+            echo "Verdict: **$verdict** · counts: $(echo "$c" | jq -r 'to_entries|map("\(.key) \(.value)")|join(" · ")')"
+            echo
+            echo "Full report: the \`drx-report\` artifact of this run. \`<!-- drx-review -->\`"
+          } > /tmp/drx-review.md
+          gh api -X POST "repos/{owner}/{repo}/pulls/$PR/reviews" \
+            -f commit_id="$SHA" -f event=COMMENT -F body=@/tmp/drx-review.md \
+            --jq '{id: .id, user: .user.login, state: .state, submitted_at: .submitted_at}'
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drx-report
+          path: .drx/latest/
+          if-no-files-found: ignore
