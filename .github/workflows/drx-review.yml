@@ -130,7 +130,7 @@ jobs:
           node "$OCR" config set custom_providers.drx-gateway.url "$BASE"
           node "$OCR" config set custom_providers.drx-gateway.protocol openai
           node "$OCR" config set custom_providers.drx-gateway.api_key "$KEY"
-          node "$OCR" config set model "$MODEL"
+          node "$OCR" config set custom_providers.drx-gateway.model "$MODEL"
 
       - name: Review the pull request
         shell: bash
