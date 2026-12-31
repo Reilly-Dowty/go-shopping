@@ -28,3 +28,10 @@ if (asJson) {
 } else {
   console.log(toMarkdown(candidates));
 }
+
+// drx G1 probe: code change to exercise the LLM engine
+export function drxG1Probe(x) { return x + 1; }
+
+// drx G1 probe 2: model-pin fix
+
+// drx G1 probe 3: retrigger after workflow model-pin fix
